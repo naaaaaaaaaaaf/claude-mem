@@ -59,6 +59,7 @@ import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource, sortPlatformSources }
 import { isSubagentEvent } from '../../shared/subagent-predicate.js';
 import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
 import { normalizeStoredPromptText, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
+import { sessionFirstPrompt } from '../../shared/session-first-prompt.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
 import { applySqliteConnectionPragmas, assertSchemaWriterCompatible, claimSchemaWriter, LATEST_SCHEMA_VERSION } from './connection.js';
 import { streamRows } from './stream-rows.js';
@@ -219,6 +220,12 @@ export interface SessionCatalogRow {
    * has words. Null when the session has no such summary. The viewer titles a Sessions row with it.
    */
   summary_title: string | null;
+  /**
+   * How the session opened: its stored first prompt (`sdk_sessions.user_prompt`), trimmed and cut to
+   * SESSION_FIRST_PROMPT_MAX_CHARS. Null when it has no words or is the `[media prompt]` stand-in (sessionFirstPrompt).
+   * The viewer names a session by it, as "First prompt", when there is no custom title and no summary.
+   */
+  first_prompt: string | null;
   started_at_epoch: number;
   item_count: number;
 }
@@ -258,6 +265,19 @@ function positiveIntegerRowLimit(limit: unknown): number | undefined {
 function importedRowProjects(row: { project: string; merged_into_project?: string | null }): string[] {
   return typeof row.merged_into_project === 'string' && row.merged_into_project
     ? [row.project, row.merged_into_project] : [row.project];
+}
+
+/**
+ * One observer turn's discovery tokens across the rows it inserted. Readers sum
+ * discovery_tokens per observation, so giving each row the whole turn counts the
+ * turn once per row. The first row carries the turn and the others carry 0.
+ * An even split would also add up, but the agent-cost-report skill counts a turn
+ * once by (memory session, created_at_epoch, discovery_tokens), and every row of
+ * a turn shares one timestamp: equal shares would collapse into one key there.
+ */
+export function splitTurnDiscoveryTokens(turnTokens: number, rowCount: number): number[] {
+  if (rowCount <= 0) return [];
+  return Array.from({ length: rowCount }, (_, index) => (index === 0 ? turnTokens : 0));
 }
 
 export class SessionStore {
@@ -354,7 +374,22 @@ export class SessionStore {
     this.ensureMergedIntoProjectCoveringIndexes();
     this.ensureNativePromptIdentity();
     this.ensureObservationFileIndex();
+    this.ensureHistoryReplayReceiptsTable();
     ensureMediaSchema(this.db);
+  }
+
+  /**
+   * v76: per-turn receipts for `claude-mem import chats --apply`. One row per
+   * source message that finished replay (stored or a genuine skip), keyed by the
+   * source message and a digest of its words, so a rerun resumes with no model
+   * call and a changed source turn is refused. Holds no transcript text or model
+   * output. Idempotent DDL, like v51/v75, so fresh and migrating DBs converge.
+   */
+  private ensureHistoryReplayReceiptsTable(): void {
+    this.db.run(`CREATE TABLE IF NOT EXISTS history_replay_receipts (
+      source_key TEXT PRIMARY KEY, source_digest TEXT NOT NULL, observation_ids TEXT NOT NULL
+    )`);
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(76, new Date().toISOString());
   }
 
   /**
@@ -400,9 +435,22 @@ export class SessionStore {
   private ensureNativePromptIdentity(): void {
     this.db.transaction(() => {
       const columns = this.db.query('PRAGMA table_info(user_prompts)').all() as TableColumnInfo[];
-      for (const column of ['native_prompt_id', 'native_prompt_hash']) {
+      for (const column of ['native_prompt_id', 'native_prompt_hash', 'workspace_sync_account']) {
         if (!columns.some(existing => existing.name === column)) this.db.run(`ALTER TABLE user_prompts ADD COLUMN ${column} TEXT`);
       }
+      // A source survives deletion of its local row only as an identity tombstone (never prompt text).
+      this.db.run(`CREATE TABLE IF NOT EXISTS workspace_prompt_sources (
+        platform_source TEXT NOT NULL, content_session_id TEXT NOT NULL, transcript_id TEXT NOT NULL,
+        prompt_row_id INTEGER REFERENCES user_prompts(id) ON DELETE SET NULL,
+        PRIMARY KEY(platform_source, content_session_id, transcript_id))`);
+      this.db.run('CREATE INDEX IF NOT EXISTS idx_workspace_prompt_rows ON workspace_prompt_sources(prompt_row_id)');
+      this.db.run(`CREATE TRIGGER IF NOT EXISTS remember_deleted_transcript_prompt BEFORE DELETE ON user_prompts
+        WHEN OLD.origin_device_id IS NULL AND OLD.native_prompt_id GLOB 'transcript:*'
+        BEGIN
+          INSERT OR IGNORE INTO workspace_prompt_sources(platform_source, content_session_id, transcript_id, prompt_row_id)
+          SELECT COALESCE(NULLIF(s.platform_source,''), '${DEFAULT_PLATFORM_SOURCE}'), s.content_session_id,
+            OLD.native_prompt_id, NULL FROM sdk_sessions s WHERE s.id = OLD.session_db_id;
+        END`);
       this.db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_prompts_native_identity
         ON user_prompts(session_db_id, native_prompt_id) WHERE native_prompt_id IS NOT NULL`);
       // The feed checks only the next legacy retry window, not the whole session.
@@ -3284,8 +3332,8 @@ export class SessionStore {
   /**
    * Session catalog for the viewer's Sessions view: newest first, one row per
    * (platform_source, content_session_id), with the session's combined
-   * observation + summary + prompt count and its newest summary's request as
-   * `summary_title`. Paged by `limit`/`offset` and filterable by project and
+   * observation + summary + prompt count, its newest summary's request as
+   * `summary_title` and its opening prompt as `first_prompt`. Paged by `limit`/`offset` and filterable by project and
    * platform so the payload stays small on large databases; `hasMore` says
    * whether older sessions follow this page. Read-only: every per-session
    * subquery is an index search, never a table scan or a sort.
@@ -3319,6 +3367,11 @@ export class SessionStore {
           ORDER BY ss.id DESC
           LIMIT 1
         ) as summary_title,
+        -- The session row's own column: no lookup, so the plan is unchanged. Read whole (the store caps it at
+        -- MAX_STORED_PROMPT_CHARS): today's writes strip its <private> blocks before storing, but older rows, imports
+        -- and synced copies may hold them, and only the whole prompt can be stripped safely. sessionFirstPrompt strips
+        -- and cuts it below; a row never carries more than its cut.
+        s.user_prompt as first_prompt,
         s.started_at_epoch,
         (
           (SELECT COUNT(*) FROM observations o WHERE o.memory_session_id = s.memory_session_id)
@@ -3345,7 +3398,10 @@ export class SessionStore {
     params.push(limit + 1, offset);
 
     const rows = this.db.prepare(query).all(...params) as SessionCatalogRow[];
-    return { sessions: rows.slice(0, limit), hasMore: rows.length > limit };
+    return {
+      sessions: rows.slice(0, limit).map(row => ({ ...row, first_prompt: sessionFirstPrompt(row.first_prompt) })),
+      hasMore: rows.length > limit,
+    };
   }
 
   /** One saved prompt with its session's fields, by the row id its save returned. */
@@ -4146,20 +4202,23 @@ export class SessionStore {
     platformSource: string; contentSessionId: string; project: string;
     nativePromptId: string; promptText: string; createdAtEpoch: number;
     hookTextVariants?: string[]; hookMatchWindowMs: number; claimedHookRowIds: Set<number>;
-  }): { reason: 'new' | 'already-imported' | 'recorded-by-hook' | 'private' | 'deleted'; hookRowId?: number } {
+  }): { reason: 'new' | 'already-imported' | 'recorded-by-hook' | 'private' | 'deleted'; hookRowId?: number; promptRowId?: number } {
     const text = normalizeStoredPromptText(prompt.promptText);
     if (!text) return { reason: 'private' };
     const platformSource = normalizePlatformSource(prompt.platformSource);
     // A resumed conversation has a new session row, but its old transcript
     // still contains the asks the owner deleted. Only later source times return.
-    if (this.isBeforeSessionDeletion(platformSource, prompt.contentSessionId, prompt.createdAtEpoch)) {
+    const transcriptId = `transcript:${prompt.nativePromptId}`;
+    if (this.isBeforeSessionDeletion(platformSource, prompt.contentSessionId, prompt.createdAtEpoch)
+      || this.db.prepare(`SELECT 1 FROM workspace_prompt_sources WHERE platform_source = ? AND content_session_id = ?
+        AND transcript_id = ? AND prompt_row_id IS NULL`).get(platformSource, prompt.contentSessionId, transcriptId)) {
       return { reason: 'deleted' };
     }
     const session = this.db.prepare(`SELECT id FROM sdk_sessions
       WHERE COALESCE(NULLIF(platform_source, ''), ?) = ? AND content_session_id = ?`)
       .get(DEFAULT_PLATFORM_SOURCE, platformSource, prompt.contentSessionId) as { id: number } | null;
     let sessionDbId = session?.id;
-    const nativePromptId = `transcript:${prompt.nativePromptId}`;
+    const nativePromptId = transcriptId;
     // A replay already owns its native row. It must not claim a nearby hook
     // row belonging to another turn; saveNativeUserPrompt below still checks
     // the replay's full-text hash before reporting it as already imported.
@@ -4168,7 +4227,7 @@ export class SessionStore {
     if (sessionDbId !== undefined && !alreadyImported) {
       const texts = [text, ...(prompt.hookTextVariants ?? []).map(normalizeStoredPromptText).filter(Boolean)];
       const hookRows = this.db.prepare(`SELECT id, created_at_epoch FROM user_prompts
-        WHERE session_db_id = ? AND native_prompt_id IS NULL
+        WHERE session_db_id = ? AND native_prompt_id IS NULL AND origin_device_id IS NULL
           AND prompt_text IN (${texts.map(() => '?').join(', ')})
           AND ABS(created_at_epoch - ?) <= ?
         ORDER BY ABS(created_at_epoch - ?), id`)
@@ -4190,7 +4249,40 @@ export class SessionStore {
     }
     const result = this.saveNativeUserPrompt(prompt.contentSessionId, sessionDbId, nativePromptId,
       prompt.promptText, prompt.promptText, { createdAtEpoch: prompt.createdAtEpoch, reopenSession: false });
-    return { reason: result.duplicate ? 'already-imported' : 'new' };
+    return { reason: result.duplicate ? 'already-imported' : 'new', promptRowId: result.id };
+  }
+
+  /** An explicit workspace import authorizes exactly the validated native turn for the connected account. */
+  importWorkspaceSyncPrompt(prompt: Parameters<SessionStore['importTranscriptUserPrompt']>[0], account: string): number | null {
+    if (!account.trim()) throw new Error('A connected Cloud Sync account is required');
+    return this.db.transaction(() => {
+      const result = this.importTranscriptUserPrompt(prompt);
+      const id = result.promptRowId ?? result.hookRowId;
+      if (id === undefined) return null;
+      const row = this.db.prepare(`SELECT workspace_sync_account, origin_device_id FROM user_prompts
+        WHERE id = ?`).get(id) as { workspace_sync_account: string | null; origin_device_id: string | null };
+      if (row.origin_device_id !== null) return null;
+      this.db.prepare(`INSERT OR IGNORE INTO workspace_prompt_sources
+        (platform_source, content_session_id, transcript_id, prompt_row_id) VALUES (?, ?, ?, ?)`)
+        .run(normalizePlatformSource(prompt.platformSource), prompt.contentSessionId, `transcript:${prompt.nativePromptId}`, id);
+      if (row.workspace_sync_account === account) return id;
+      if (row.workspace_sync_account !== null) throw new Error('This prompt was approved for a different Cloud Sync account');
+      // Even a positive pre-launch stamp may describe a local-only baseline. Request the normal
+      // idempotent push once, then preserve later acknowledgments on repeated setup runs.
+      this.db.prepare(`UPDATE user_prompts SET workspace_sync_account = ?,
+        synced_at = CASE WHEN synced_at < 0 THEN synced_at ELSE NULL END WHERE id = ?`).run(account, id);
+      this.db.prepare("DELETE FROM sync_launch_exclusions WHERE kind = 'prompt' AND origin_local_id = ?").run(String(id));
+      return id;
+    }).immediate();
+  }
+
+  /** Only the normal validated push acknowledgment stamps an approved, previously queued native row. */
+  workspacePromptSyncCounts(ids: ReadonlySet<number>): { queued: number; confirmed: number; failed: number } {
+    const counts = this.db.prepare(`SELECT count(*) FILTER (WHERE synced_at IS NULL) AS queued,
+      count(*) FILTER (WHERE synced_at > 0) AS confirmed FROM user_prompts
+      WHERE id IN (SELECT value FROM json_each(?)) AND origin_device_id IS NULL
+        AND workspace_sync_account IS NOT NULL`).get(JSON.stringify([...ids])) as { queued: number; confirmed: number };
+    return { ...counts, failed: ids.size - counts.queued - counts.confirmed };
   }
 
   /** Prompts claude-mem's hooks recorded since `sinceEpochMs` (everything the transcript import did not write). */
@@ -4462,6 +4554,8 @@ export class SessionStore {
     generatedByModel?: string,
     options: {
       skipTitleDedup?: boolean;
+      /** Historical replay records distinct source turns even when the observer gives them identical text. */
+      sourceEventKey?: string;
       committedToolUses?: { platformSource: string; contentSessionId: string; toolUseIds: string[] };
     } = {}
   ): {
@@ -4520,7 +4614,9 @@ export class SessionStore {
           continue;
         }
 
-        const legacyHash = computeObservationContentHash(memorySessionId, observation.title, observation.narrative);
+        const legacyHash = options.sourceEventKey
+          ? 'event-' + createHash('sha256').update(JSON.stringify([memorySessionId, options.sourceEventKey, observation.title, observation.narrative])).digest('hex')
+          : computeObservationContentHash(memorySessionId, observation.title, observation.narrative);
         if (legacyHash.startsWith('tuple-')) {
           const previousHash = computeLegacyObservationContentHash(memorySessionId, observation.title, observation.narrative);
           const previousDetailsHash = computeObservationDetailsHash(previousHash, observation);
@@ -4642,6 +4738,12 @@ export class SessionStore {
         reinforceObservation(this.db, existing.id, reconfirmedOn);
         observationIds.push(existing.id);
         mergedIntoExisting.push(false);
+      }
+
+      if (insertedObservationIds.length > 1) {
+        const shareStmt = this.cachedStatement('UPDATE observations SET discovery_tokens = ? WHERE id = ?');
+        const shares = splitTurnDiscoveryTokens(discoveryTokens, insertedObservationIds.length);
+        insertedObservationIds.forEach((id, index) => shareStmt.run(shares[index], id));
       }
 
       let summaryId: number | null = null;
@@ -4770,7 +4872,8 @@ export class SessionStore {
    * derives it from the turn's streamed assistant frames, which a gateway that
    * synthesizes streaming reports with zero input tokens (#3664); the turn's
    * result message carries the real usage. Callers pass only rows the turn
-   * inserted, never ones it merged into from earlier turns.
+   * inserted, never ones it merged into from earlier turns. The first observation
+   * carries the total and the others 0; the summary keeps the whole turn.
    */
   updateDiscoveryTokens(observationIds: number[], summaryId: number | null, discoveryTokens: number): void {
     if (observationIds.length === 0 && summaryId === null) return;
@@ -4782,8 +4885,12 @@ export class SessionStore {
       const observationStmt = this.cachedStatement(`UPDATE observations SET discovery_tokens = ?,
         synced_at = CASE WHEN discovery_tokens IS NOT ? THEN NULL ELSE synced_at END
         WHERE id = ? AND discovery_tokens IS NOT ? RETURNING project, merged_into_project`);
-      for (const id of observationIds) {
-        const changed = observationStmt.all(discoveryTokens, discoveryTokens, id, discoveryTokens) as Array<{ project: string; merged_into_project: string | null }>;
+      const existsStmt = this.cachedStatement('SELECT 1 FROM observations WHERE id = ?');
+      const turnRows = [...new Set(observationIds)].filter(id => existsStmt.get(id) != null);
+      const shares = splitTurnDiscoveryTokens(discoveryTokens, turnRows.length);
+      for (const [index, id] of turnRows.entries()) {
+        const share = shares[index];
+        const changed = observationStmt.all(share, share, id, share) as Array<{ project: string; merged_into_project: string | null }>;
         for (const row of changed) for (const project of importedRowProjects(row)) projects.add(project);
       }
       if (summaryId !== null) {
