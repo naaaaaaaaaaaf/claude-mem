@@ -16,6 +16,7 @@ import { IS_WINDOWS, installedPluginsPath, marketplaceDirectory, readPluginVersi
 import { getWorkerBaseUrl, resolvePluginRoot, withWorkerAuth, type PluginRootResolution } from '../../shared/worker-utils.js';
 import {
   AUTO_UPDATE_OFF_DECISIONS,
+  AUTO_UPDATE_SUPERVISOR_NEVER_STARTED_STAGE,
   AutoUpdateCheckError,
   claudeCodeBackgroundUpdateSetting,
   describeAutoUpdateDecision,
@@ -27,6 +28,7 @@ import {
 import { readClaudeMemInstallShape, type ClaudeMemInstallShape } from '../../services/auto-update/auto-update-install-shape.js';
 import {
   autoUpdateBrokenInstall,
+  autoUpdateFixCommand,
   autoUpdateFixInstruction,
   autoUpdateStatePath,
   describeAutoUpdateBrokenInstall,
@@ -57,7 +59,8 @@ import { paths } from '../../shared/paths.js';
 import { findOrphanedChromaRoots, readProcessTablePosix } from '../../supervisor/orphan-chroma-sweep.js';
 import { isPidAlive } from '../../supervisor/process-registry.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
-import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { CANONICAL_CLOUD_SYNC_HUB_URL, SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import { checkCloudSyncHubUrl, isCloudSyncConfigured } from '../../shared/cloud-sync-hub-url.js';
 import { SNAPSHOT_FILE_PATTERN } from '../../services/backup/snapshot-files.js';
 import { checkWindowsGitBash } from '../utils/windows-git-bash-preflight.js';
 import {
@@ -69,6 +72,7 @@ import {
   currentLauncherHostEnvironment,
   findExecutableOnPath,
   launcherFileEmbedsBundle,
+  pathEntryDirectory,
   probeLauncherVersion,
   resolveLauncherBinaryPath,
   verifyLauncherSignature,
@@ -508,7 +512,7 @@ function pathWithoutRunningCli(pathValue: string, platform: NodeJS.Platform, run
   if (!runningCli || !runningCli.includes(`${platformPath.sep}_npx${platformPath.sep}`)) return pathValue;
   return pathValue
     .split(platformPath.delimiter)
-    .filter(directory => !directoryRunsCli(directory.trim(), platform, runningCli))
+    .filter(pathEntry => !directoryRunsCli(pathEntryDirectory(pathEntry), platform, runningCli))
     .join(platformPath.delimiter);
 }
 
@@ -786,8 +790,9 @@ export function autoUpdateDoctorSources(pluginRoot: PluginRootResolution | null)
  *    check's own gates 1 and 2, only while the worker has recorded none, and
  *    says so;
  *  - the installed version, the promoted version last seen, the last check;
- *  - the last attempt, with its stage, and whether a worker has since shown
- *    the install works; an attempt in flight;
+ *  - the last attempt and its stage, an optional manual retry for the current
+ *    promotion, and whether a worker has since shown the install works;
+ *    an attempt in flight;
  *  - Claude Code's own background update of claude-mem's marketplace as
  *    Claude Code reads it now, and what claude-mem last did with it;
  *  - with no state file, that no check has run here yet.
@@ -833,7 +838,19 @@ export function autoUpdateCheck(sources: AutoUpdateDoctorSources): CheckResult {
     if (state.inFlightAttempt !== null) lines.push(describeAttemptInFlight(state.inFlightAttempt, sources));
   }
   lines.push(describeClaudeCodeBackgroundUpdate(state, sources));
-  if (broken !== null) lines.push(autoUpdateFixInstruction(broken.fix, targetVersionOf(broken)));
+  const lastAttempt = state?.lastAttemptOutcome;
+  if (broken !== null) {
+    lines.push(autoUpdateFixInstruction(broken.fix, targetVersionOf(broken)));
+  } else if (
+    state?.inFlightAttempt === null &&
+    lastAttempt?.result === 'failed' &&
+    lastAttempt.failureStage === AUTO_UPDATE_SUPERVISOR_NEVER_STARTED_STAGE &&
+    lastAttempt.previousVersion === sources.installedVersion &&
+    lastAttempt.targetVersion === state.lastSeenPromotedVersion
+  ) {
+    const command = lastAttempt.fixCommand ?? autoUpdateFixCommand(lastAttempt.targetVersion);
+    lines.push(`To retry the update manually, run \`${command}\`.`);
+  }
 
   return { name, status: warnings.length > 0 ? 'warn' : 'ok', detail: lines.join('\n'), required: false };
 }
@@ -1260,6 +1277,55 @@ export function databaseFileCheck(
   };
 }
 
+type CloudSyncSettings = Pick<SettingsDefaults, 'CLAUDE_MEM_CLOUD_SYNC_TOKEN' | 'CLAUDE_MEM_CLOUD_SYNC_USER_ID' | 'CLAUDE_MEM_CLOUD_SYNC_HUB_URL'>;
+
+/**
+ * Cloud Sync as the worker resolves it: the shared configured predicate and
+ * hub URL check. Only the hub's host is printed: doctor output gets pasted
+ * into public issues, and a URL can carry credentials or a token query.
+ */
+function describeCloudSync(settings: CloudSyncSettings): { text: string; refused: boolean } {
+  if (!isCloudSyncConfigured(settings)) {
+    if ((settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL ?? '').trim() === '') return { text: 'Cloud Sync: off', refused: false };
+    const missing = (settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN ?? '') === '' ? 'no token' : 'no user id';
+    return { text: `Cloud Sync: off (${missing})`, refused: false };
+  }
+  const hub = checkCloudSyncHubUrl(settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL);
+  if (hub.refusal) return { text: hub.refusal, refused: true };
+  if (hub.url === CANONICAL_CLOUD_SYNC_HUB_URL) return { text: 'Cloud Sync: canonical hub', refused: false };
+  return { text: `Cloud Sync: custom hub (${new URL(hub.url).host})`, refused: false };
+}
+
+/**
+ * Report the settings file a user can actually fix: missing, unreadable or
+ * unparsable, plus Cloud Sync as the worker resolves it. A UTF-8 BOM is fine:
+ * the loader strips it. Not required: a settings problem must be visible
+ * without turning `doctor` into a failing gate for every install.
+ */
+export function settingsFileCheck(settingsPath: string, settings: CloudSyncSettings): CheckResult {
+  const name = 'Settings file';
+  if (!existsSync(settingsPath)) {
+    return { name, status: 'warn', detail: `not found at ${settingsPath} — defaults apply`, required: false };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(settingsPath, 'utf8');
+  } catch (error: unknown) {
+    return { name, status: 'fail', detail: `unreadable: ${error instanceof Error ? error.message : String(error)}`, required: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    return { name, status: 'fail', detail: 'not valid JSON — readers fall back to defaults (check for a truncated write)', required: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { name, status: 'fail', detail: 'not a JSON object — readers fall back to defaults', required: false };
+  }
+  const sync = describeCloudSync(settings);
+  return { name, status: sync.refused ? 'warn' : 'ok', detail: `valid JSON · ${sync.text}`, required: false };
+}
+
 export async function runDoctorCommand(): Promise<void> {
   const checks: CheckResult[] = [];
   const dataDir = resolveDataDir();
@@ -1311,6 +1377,7 @@ export async function runDoctorCommand(): Promise<void> {
   // Settings are read once for the remaining rows; readOnly keeps doctor from
   // seeding or migrating the file.
   const doctorSettings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, true, { readOnly: true });
+  checks.push(settingsFileCheck(USER_SETTINGS_PATH, doctorSettings));
   const compatPreset = resolveOpenAICompatPreset(doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_PRESET);
   const compatConfiguredModel = (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL ?? '').trim();
   // One resolution, shared by the Host model row and the observer provider row:

@@ -371,6 +371,21 @@ describe('claude-mem launcher', () => {
     expect(result.stderr).toBe('');
   });
 
+  it('honors the disabled plugin when settings.json starts with a UTF-8 BOM', () => {
+    const temporaryHome = makeTemporaryHome();
+    makeStubPluginRoot(cacheVersionRoot(temporaryHome, '13.12.0'));
+    writeFileSync(
+      path.join(temporaryHome, '.claude', 'settings.json'),
+      '\uFEFF' + JSON.stringify({ enabledPlugins: { 'claude-mem@thedotmack': false } }),
+    );
+
+    const result = runObservationHook({ temporaryHome });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toBe('');
+  });
+
   it('delivers stdin to worker-service.cjs byte for byte', () => {
     const temporaryHome = makeTemporaryHome();
     const environmentRoot = makeStubPluginRoot(path.join(temporaryHome, 'env-root'));
@@ -418,7 +433,7 @@ describe('claude-mem launcher', () => {
     }
   });
 
-  it('reports an empty stdin payload, drops CAPTURE_BROKEN and skips the worker (#2188)', () => {
+  it('reports an empty stdin payload, logs it to runner-errors.log and skips the worker (#2188)', () => {
     const temporaryHome = makeTemporaryHome();
     const environmentRoot = makeStubPluginRoot(path.join(temporaryHome, 'env-root'));
 
@@ -431,7 +446,8 @@ describe('claude-mem launcher', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toBe('');
     expect(result.stderr).toContain('empty stdin payload received — issue #2188');
-    expect(readFileSync(path.join(temporaryHome, '.claude-mem', 'CAPTURE_BROKEN'), 'utf-8')).toContain('issue #2188');
+    expect(readFileSync(path.join(temporaryHome, '.claude-mem', 'logs', 'runner-errors.log'), 'utf-8')).toContain('issue #2188');
+    expect(existsSync(path.join(temporaryHome, '.claude-mem', 'CAPTURE_BROKEN'))).toBe(false);
   });
 
   it('records an empty stdin payload under a ~-relative CLAUDE_MEM_DATA_DIR in home, not the project', () => {
@@ -448,7 +464,7 @@ describe('claude-mem launcher', () => {
     });
 
     expect(result.status).toBe(0);
-    expect(readFileSync(path.join(temporaryHome, 'tilde-data', 'CAPTURE_BROKEN'), 'utf-8')).toContain('issue #2188');
+    expect(readFileSync(path.join(temporaryHome, 'tilde-data', 'logs', 'runner-errors.log'), 'utf-8')).toContain('issue #2188');
     expect(existsSync(path.join(project, '~'))).toBe(false);
   });
 

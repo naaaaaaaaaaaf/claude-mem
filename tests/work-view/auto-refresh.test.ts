@@ -1712,6 +1712,102 @@ describe('a group left without a review (#6432)', () => {
     } finally { unregister(); database.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('a review refused only for its length, then left out of the retry, is saved trimmed and the refresh goes on (#6568)', async () => {
+    const dir = scratchDir('auto-refresh-review-long-then-left-out');
+    const database = fixtureDatabase();
+    try {
+      const task = buildRefreshTask(threeDueRequests(dir, database));
+      const laterSteps: string[] = [];
+      let reviewAsks = 0;
+      const result = await task.run(async (prompt: string) => {
+        if (!prompt.includes('Do only section 2')) { laterSteps.push(prompt); return defaultAnswer(prompt); }
+        // The first answer's summaries are too long; the retry then holds no review at all.
+        return JSON.stringify({ reviews: reviewAsks++ ? [] : showsIn(prompt).map(show => ({ ...reviewOf(show), summary: 'x'.repeat(320) })) });
+      }, 'claude-code');
+      expect(reviewAsks).toBe(2);
+      expect(laterSteps.length).toBeGreaterThan(0);
+      const saved = Object.values(readLedger(dir).progress) as any[];
+      expect(saved).toHaveLength(3);
+      for (const entry of saved) expect(entry.summary.length).toBeLessThanOrEqual(280);
+      expect(task.groupsLeftWithoutReview).toBe(0);
+      expect(result).toContain('3 fields trimmed or dropped after retry');
+    } finally { database.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a review refused for empty outcome.landed.text, then left out of the retry, drops landed and the refresh goes on (#6568)', async () => {
+    const dir = scratchDir('auto-refresh-review-empty-landed-left-out');
+    const database = fixtureDatabase();
+    try {
+      const task = buildRefreshTask(threeDueRequests(dir, database));
+      const laterSteps: string[] = [];
+      let reviewAsks = 0;
+      await task.run(async (prompt: string) => {
+        if (!prompt.includes('Do only section 2')) { laterSteps.push(prompt); return defaultAnswer(prompt); }
+        return JSON.stringify({
+          reviews: reviewAsks++ ? [] : showsIn(prompt).map(show => ({
+            ...reviewOf(show),
+            outcome: { landed: { text: '', at: null, evidence: [] }, usage: null, value: null, regressions: [], changes: [] },
+          })),
+        });
+      }, 'claude-code');
+      expect(reviewAsks).toBe(2);
+      expect(laterSteps.length).toBeGreaterThan(0);
+      const saved = Object.values(readLedger(dir).progress) as any[];
+      expect(saved).toHaveLength(3);
+      for (const entry of saved) expect(entry.outcome?.landed).toBeNull();
+      expect(task.groupsLeftWithoutReview).toBe(0);
+    } finally { database.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a review refused for ownerMove on a shipped request, a bad usage level and non-list regressions, then left out of the retry, is saved without them (#6645)', async () => {
+    const dir = scratchDir('auto-refresh-review-refused-fields-left-out');
+    const database = fixtureDatabase();
+    try {
+      const task = buildRefreshTask(threeDueRequests(dir, database));
+      const laterSteps: string[] = [];
+      let reviewAsks = 0;
+      const result = await task.run(async (prompt: string) => {
+        if (!prompt.includes('Do only section 2')) { laterSteps.push(prompt); return defaultAnswer(prompt); }
+        return JSON.stringify({
+          reviews: reviewAsks++ ? [] : showsIn(prompt).map(show => ({
+            ...reviewOf(show), state: 'shipped', percent: 100, shippedAt: '2026-10-03T00:00:00Z',
+            ownerMove: { what: 'Merge it.', since: null },
+            outcome: { usage: { level: 'heavy', text: 'Opened daily.', evidence: [] }, regressions: 'none' },
+          })),
+        });
+      }, 'claude-code');
+      expect(reviewAsks).toBe(2);
+      expect(laterSteps.length).toBeGreaterThan(0);
+      const saved = Object.values(readLedger(dir).progress) as any[];
+      expect(saved).toHaveLength(3);
+      for (const entry of saved) {
+        expect(entry.state).toBe('shipped');
+        expect(entry.ownerMove ?? null).toBeNull();
+        expect(entry.outcome.usage).toBeNull();
+        expect(entry.outcome.regressions).toEqual([]);
+      }
+      expect(task.groupsLeftWithoutReview).toBe(0);
+      expect(result).toContain('9 fields trimmed or dropped after retry');
+    } finally { database.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a retry that returns a bad review does not fall back to the first answer (#6568)', async () => {
+    const dir = scratchDir('auto-refresh-review-retry-bad-no-fallback');
+    const database = fixtureDatabase();
+    try {
+      const task = buildRefreshTask(threeDueRequests(dir, database));
+      let reviewAsks = 0;
+      await expect(task.run(async (prompt: string) => {
+        if (!prompt.includes('Do only section 2')) return defaultAnswer(prompt);
+        return JSON.stringify({
+          reviews: reviewAsks++
+            ? showsIn(prompt).map(show => ({ ...reviewOf(show), state: 'bogus' }))
+            : showsIn(prompt).map(show => ({ ...reviewOf(show), summary: 'x'.repeat(320) })),
+        });
+      }, 'claude-code')).rejects.toThrow(/state must be one of/);
+    } finally { database.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each([
     ['could not be written', 'the disk is full'],
     ['was refused by the check', 'state must be one of shipped, in-progress, stalled, abandoned, unknown.'],
