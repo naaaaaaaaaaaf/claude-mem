@@ -268,6 +268,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_PROVIDER: string;
   CLAUDE_MEM_PROVIDER_BY_SOURCE: string;          // JSON object mapping a platform source to a provider, e.g. {"codex":"codex"}; empty = off, global provider for every source
   CLAUDE_MEM_OBSERVER_ENABLED: string;
+  CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS: string;
   CLAUDE_MEM_MEDIA_CAPTURE_ENABLED: string;
   CLAUDE_MEM_MEDIA_INFERENCE_ENABLED: string;
   CLAUDE_MEM_CODEX_MODEL: string;
@@ -366,6 +367,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_FOLDER_MD_SKELETON_DENYLIST: string;
   CLAUDE_MEM_SEMANTIC_INJECT: string;        
   CLAUDE_MEM_SEMANTIC_INJECT_LIMIT: string;  
+  CLAUDE_MEM_SEMANTIC_INJECT_MAX_PER_SESSION: string;
   CLAUDE_MEM_SEMANTIC_INJECT_FORMAT: string;
   CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES: string;
   CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_CONCEPTS: string;
@@ -613,6 +615,7 @@ export class SettingsDefaultsManager {
     // transcripts have no total cap either. Images stay until their event is
     // deleted. Installs seeded with 'false' move once (CHANGED_SHIPPED_DEFAULTS).
     CLAUDE_MEM_MEDIA_CAPTURE_ENABLED: 'true',
+    CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS: 'false',
     // Stays off: sending images to the observer model is separate and paid.
     CLAUDE_MEM_MEDIA_INFERENCE_ENABLED: 'false',
     CLAUDE_MEM_CODEX_MODEL: '', // Empty uses the Codex default model.
@@ -722,6 +725,7 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_FOLDER_MD_SKELETON_DENYLIST: '[]',  // #2400 — JSON array of glob patterns; when a folder matches AND its generated CLAUDE.md would be empty/skeleton, skip injection (avoids polluting non-content dirs with empty skeletons). Default [] preserves existing behavior.
     CLAUDE_MEM_SEMANTIC_INJECT: 'false',             // Inject relevant past observations on every UserPromptSubmit (experimental, disabled by default)
     CLAUDE_MEM_SEMANTIC_INJECT_LIMIT: '5',           // Top-N most relevant observations to inject per prompt
+    CLAUDE_MEM_SEMANTIC_INJECT_MAX_PER_SESSION: '0',
     CLAUDE_MEM_SEMANTIC_INJECT_FORMAT: 'narrative',  // 'narrative' = title + full narrative per match; 'index' = id + title + subtitle, expanded via get_observations
     CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES: '',
     CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_CONCEPTS: '',

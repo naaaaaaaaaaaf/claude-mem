@@ -193,6 +193,7 @@ import { FormattingService } from './worker/FormattingService.js';
 import { TimelineService } from './worker/TimelineService.js';
 import { SessionEventBroadcaster } from './worker/events/SessionEventBroadcaster.js';
 import { SessionCompletionHandler } from './worker/session/SessionCompletionHandler.js';
+import { startDeliverableReviewMaintenance } from './work-view/automatic-deliverable-reviews.js';
 import { setIngestContext, attachIngestGeneratorStarter } from './worker/http/shared.js';
 import { DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, expandHomePath, scopeNativeHookBackedCodexWatches, loadTranscriptWatchConfig } from './transcripts/config.js';
 import { TranscriptWatcher } from './transcripts/watcher.js';
@@ -238,6 +239,7 @@ import { ViewerSyncService, ViewerActivity } from './sync/ViewerSyncService.js';
 import { TeamBrainRoutes } from './worker/http/routes/TeamBrainRoutes.js';
 import { BackupRoutes } from './worker/http/routes/BackupRoutes.js';
 import { applyPendingRestore } from './backup/restore-swap.js';
+import { restoreCatchUpScope } from './sync/restore-catch-up.js';
 
 import { CorpusStore } from './worker/knowledge/CorpusStore.js';
 import { CorpusBuilder } from './worker/knowledge/CorpusBuilder.js';
@@ -390,6 +392,7 @@ export class WorkerService implements WorkerRef {
    * first step: the shutdown waits for these commands after that, and force-stops any still running before it exits.
    */
   private conversationContinuationRunner: ConversationContinuationRunner | null = null;
+  private stopDeliverableReviewMaintenance?: () => void;
   private sharedWorkSync: SharedWorkSync | null = null;
 
   private chromaMcpManager: ChromaMcpManager | null = null;
@@ -450,6 +453,7 @@ export class WorkerService implements WorkerRef {
       sessionManager: this.sessionManager,
       dbManager: this.dbManager,
       eventBroadcaster: this.sessionEventBroadcaster,
+      notifyReviewStackChanged: () => this.notifyReviewStackChanged(),
     });
 
     this.sessionManager.setOnPendingMutate(() => this.broadcastProcessingStatus());
@@ -1145,6 +1149,11 @@ export class WorkerService implements WorkerRef {
     });
   }
 
+  private notifyReviewStackChanged(): void {
+    this.workViewRoutes?.publishReviewStackChanged();
+    this.dbManager.getCloudSync()?.notify();
+  }
+
   private async initializeBackground(): Promise<void> {
     try {
       logger.info('WORKER', 'Background initialization starting...');
@@ -1191,6 +1200,11 @@ export class WorkerService implements WorkerRef {
       // the database; the restore waits that long for it to let go.
       await applyPendingRestore(DB_PATH, paths.backups(), {
         busyRetryWindowMs: getPlatformTimeout(WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS),
+        restoreCatchUpScope: restoreCatchUpScope(
+          settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL,
+          settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+          settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID,
+        ),
       });
 
       logger.info('WORKER', 'Checking for one-time CWD remap...');
@@ -1271,11 +1285,13 @@ export class WorkerService implements WorkerRef {
       this.server.registerRoutes(this.workViewRoutes);
       this.server.registerRoutes(new ReviewStackRoutes(
         this.dbManager.getConnection(), this.dbManager.getSessionStore().getLocalSyncDeviceId(),
-        () => {
-          this.workViewRoutes?.publishReviewStackChanged();
-          this.dbManager.getCloudSync()?.notify();
-        },
+        () => this.notifyReviewStackChanged(),
+        () => this.workViewRoutes!.readWorkSnapshot(),
       ));
+      this.stopDeliverableReviewMaintenance = startDeliverableReviewMaintenance(
+        this.dbManager.getSessionStore(), () => SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH),
+        () => this.notifyReviewStackChanged(),
+      );
       this.initPhaseTracker.setInitPhase('db_ready');
 
       // Write hooks never wait on the worker: they spool one file per event.
@@ -1329,6 +1345,11 @@ export class WorkerService implements WorkerRef {
         const syncApply = new SyncApply(this.dbManager.getConnection(), {
           deviceId: pullDeviceId,
           chromaSync: this.dbManager.getChromaSync(),
+          restoreCatchUpScope: restoreCatchUpScope(
+            settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL,
+            settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+            pullDeviceId,
+          ),
         });
         this.syncClient = new SyncClient(syncApply, {
           hubUrl: pullHubUrl,
@@ -1735,6 +1756,7 @@ export class WorkerService implements WorkerRef {
         void this.deepSearchClient.close();
         this.workViewRoutes?.close();
         this.workViewRoutes = null;
+        this.stopDeliverableReviewMaintenance?.();
         this.sharedWorkSync?.close();
         this.sharedWorkSync = null;
         this.stopPendingSessionResume();
