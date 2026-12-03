@@ -1249,6 +1249,7 @@ var init_SettingsDefaultsManager = __esm({
         // Inject relevant past observations on every UserPromptSubmit (experimental, disabled by default)
         CLAUDE_MEM_SEMANTIC_INJECT_LIMIT: "5",
         // Top-N most relevant observations to inject per prompt
+        CLAUDE_MEM_SEMANTIC_INJECT_MAX_PER_SESSION: "0",
         CLAUDE_MEM_SEMANTIC_INJECT_FORMAT: "narrative",
         // 'narrative' = title + full narrative per match; 'index' = id + title + subtitle, expanded via get_observations
         CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES: "",
@@ -4839,7 +4840,7 @@ function getCredential(key) {
   const env = loadClaudeMemEnv();
   return env[key];
 }
-var CREDENTIAL_KEYS;
+var CREDENTIAL_KEYS, STORED_LOGIN_REFRESH_MARGIN_MS;
 var init_EnvManager = __esm({
   "src/shared/EnvManager.ts"() {
     "use strict";
@@ -4862,6 +4863,7 @@ var init_EnvManager = __esm({
       "OPENAI_COMPAT_API_KEYS",
       "CLAUDE_CODE_OAUTH_TOKEN"
     ];
+    STORED_LOGIN_REFRESH_MARGIN_MS = 15 * 6e4;
   }
 });
 
