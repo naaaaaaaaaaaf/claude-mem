@@ -7,7 +7,7 @@ import { historyContentId, isHistoryMemorySessionOf } from '../history-import/co
 import type { ProjectKeySource } from '../../utils/project-name.js';
 import type { ProjectExclusionCatalog } from '../../shared/project-list.js';
 import { projectReadKeys, projectScopeSql, scopedProjects } from './project-read-keys.js';
-import { searchProjectScopeSql, type SearchProjectScope } from './search-project-scope.js';
+import { promptSearchProjectScopeSql, searchProjectScopeSql, type SearchProjectScope } from './search-project-scope.js';
 import { VISIBLE_USER_PROMPT_SQL } from './user-prompt-visibility.js';
 import { projectToolErrorQualification, toolErrorMetadataSqlPredicate } from '../../shared/tool-error-qualification.js';
 import {
@@ -1545,6 +1545,13 @@ export class SessionStore {
       this.db.transaction(() => {
         this.db.run(newDdl);
         this.db.run(`INSERT INTO observations_new (${columnList}) SELECT ${columnList} FROM observations`);
+        // The copy records only surviving IDs, or zero when the table is empty.
+        this.db.run(`
+          UPDATE sqlite_sequence AS replacement SET seq = previous.seq
+          FROM sqlite_sequence AS previous
+          WHERE replacement.name = 'observations_new' AND previous.name = 'observations'
+            AND replacement.seq < previous.seq
+        `);
         this.db.run('DROP TABLE observations');
         this.db.run('ALTER TABLE observations_new RENAME TO observations');
         for (const sql of dependentSql) this.db.run(sql);
@@ -5220,7 +5227,7 @@ export class SessionStore {
     const additionalConditions: string[] = [];
     if (options.viewerSearch) additionalConditions.push(VISIBLE_USER_PROMPT_SQL);
 
-    const scope = searchProjectScopeSql('s', options, { includeMerged: false });
+    const scope = promptSearchProjectScopeSql(this.db, options);
     if (scope) {
       additionalConditions.push(scope.sql);
       params.push(...scope.params);
@@ -5284,7 +5291,9 @@ export class SessionStore {
     for (const source of sources) {
       const conditions: string[] = [];
       const params: Array<string | number> = [];
-      const scope = searchProjectScopeSql(source.alias, options, { includeMerged: source.includeMerged });
+      const scope = source.includeMerged
+        ? searchProjectScopeSql(source.alias, options, { includeMerged: true })
+        : promptSearchProjectScopeSql(this.db, options);
       if (scope) {
         conditions.push(scope.sql);
         params.push(...scope.params);
