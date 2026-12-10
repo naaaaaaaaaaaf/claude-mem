@@ -2861,10 +2861,12 @@ function mergeProducts(lists, limit = 60) {
   const recorded = lists.flat();
   const resolveSha = commitShaResolver(recorded.flatMap((product) => product.kind === "commit" && product.sha ? [product.sha] : product.heads ?? []));
   const products = recorded.map((product) => product.kind === "commit" && product.sha ? { ...product, sha: resolveSha(product.sha) ?? product.sha } : product);
+  products.sort((a, b) => (b.atEpoch ?? 0) - (a.atEpoch ?? 0));
   const pushesByBranch = /* @__PURE__ */ new Map(), repoByHead = /* @__PURE__ */ new Map(), repoBySource = /* @__PURE__ */ new Map();
   for (const product of products) if (product.kind === "branch" && product.repo) {
-    if (!pushesByBranch.has(product.branch)) pushesByBranch.set(product.branch, []);
-    pushesByBranch.get(product.branch).push(product);
+    const latest = pushesByBranch.get(product.branch);
+    if (!latest) pushesByBranch.set(product.branch, [product]);
+    else if (latest.length === 1 && latest[0].repo !== product.repo) latest.push(product);
     for (const head of product.heads ?? []) {
       const sha = resolveSha(head);
       if (sha === null) continue;
@@ -2888,7 +2890,7 @@ function mergeProducts(lists, limit = 60) {
     repoBySource.get(source).add(repo);
   }
   const unique = /* @__PURE__ */ new Map();
-  for (const product of products.sort((a, b) => (b.atEpoch ?? 0) - (a.atEpoch ?? 0))) {
+  for (const product of products) {
     const isGit = product.kind === "commit" || product.kind === "branch";
     const sourceRepos = repoBySource.get(sourceKey(product));
     const repo = isGit && !product.repo ? repoOf(product) ?? (product.kind === "commit" && sourceRepos?.size === 1 ? [...sourceRepos][0] : null) : null;
@@ -3837,10 +3839,20 @@ function buildHumanRequests(view, records2 = {}, { titleCache = {}, ledger = nul
     const key = conversationKey(session);
     if (key && !sessionsByKey.has(key)) sessionsByKey.set(key, session);
   }
+  let projectsByGroup;
   const rootFromMembers = (groupId, group) => {
     const anchorRoot = getProjectRoot(sessionsByKey.get(group.anchor)?.project);
     if (anchorRoot) return anchorRoot;
-    const memberRoots = new Set(Object.entries(ledger.groups.conversations).filter(([, id]) => id === groupId).map(([key]) => getProjectRoot(sessionsByKey.get(key)?.project)).filter(Boolean));
+    if (!projectsByGroup) {
+      projectsByGroup = /* @__PURE__ */ new Map();
+      for (const [key, session] of sessionsByKey) {
+        const id = ledger.groups.conversations[key];
+        if (!id) continue;
+        if (!projectsByGroup.has(id)) projectsByGroup.set(id, []);
+        projectsByGroup.get(id).push(session.project);
+      }
+    }
+    const memberRoots = new Set((projectsByGroup.get(groupId) ?? []).map((project) => getProjectRoot(project)).filter(Boolean));
     return memberRoots.size === 1 ? [...memberRoots][0] : NO_PROJECT;
   };
   const derivedRoots = /* @__PURE__ */ new Map();
@@ -4119,19 +4131,23 @@ function createSharedBatch(entries, { batchId, writer }) {
   if (!Array.isArray(entries) || !entries.length || entries.length > SHARED_WORK_MAX_UPDATES) fail("invalid batch size");
   const identities = /* @__PURE__ */ new Set();
   const groups = [[]];
+  let groupBytes = 2;
   for (const entry of entries) {
     if (entry.batch !== batchId || entry.writer !== writer) fail("entry belongs to another batch");
     const identity = sharedIdentity(entry.kind, entry.key);
     if (identities.has(identity)) fail("duplicate logical object in batch");
     identities.add(identity);
     const ref = sharedEntryRef(entry);
+    const refBytes = bytes(canonicalJson(ref));
+    if (refBytes + 2 > SHARED_WORK_MAX_MANIFEST_BYTES) fail("manifest reference exceeds byte limit");
     let group = groups.at(-1);
-    if (bytes(canonicalJson([...group, ref])) > SHARED_WORK_MAX_MANIFEST_BYTES) {
+    if (group.length && groupBytes + 1 + refBytes > SHARED_WORK_MAX_MANIFEST_BYTES) {
       group = [];
       groups.push(group);
+      groupBytes = 2;
     }
+    groupBytes += (group.length ? 1 : 0) + refBytes;
     group.push(ref);
-    if (bytes(canonicalJson(group)) > SHARED_WORK_MAX_MANIFEST_BYTES) fail("manifest reference exceeds byte limit");
   }
   if (groups.length > SHARED_WORK_MAX_PARTS) fail("too many manifest parts");
   const manifests = groups.map((refs, part) => {
@@ -6977,7 +6993,9 @@ function safeRead(database, sql, params = []) {
 }
 function activitySignature(database) {
   const heads = ["observations", "session_summaries", "tool_uses", "user_prompts"].map((table) => {
-    const row = safeRead(database, `SELECT MAX(id) AS id, COUNT(*) AS count FROM ${table}`)[0];
+    const row = safeRead(database, `SELECT
+      (SELECT MAX(id) FROM ${table}) AS id,
+      (SELECT COUNT(*) FROM ${table}) AS count`)[0];
     return `${table}:${row?.id ?? 0}:${row?.count ?? 0}`;
   });
   const sessions = safeRead(database, `SELECT MAX(id) AS id, COUNT(*) AS count, MAX(completed_at_epoch) AS completed,
@@ -28319,9 +28337,12 @@ function foldSharedRows(items, context, includeHistory, values2, previousValues 
         valueHash: sharedValueHash(entry.kind, entry.key, entry.value, entry.deleted)
       };
     };
-    const current = recordOf(latest);
-    heads.set(identity, sameRevision.map(recordOf));
-    if (history && latest.kind === "group") history.set(identity, entries.map(recordOf));
+    const currentHeads = sameRevision.map(recordOf);
+    heads.set(identity, currentHeads);
+    if (history && latest.kind === "group") {
+      const earlier = entries.slice(0, -currentHeads.length).map(recordOf);
+      history.set(identity, earlier.concat(currentHeads.map((head) => ({ ...head }))));
+    }
     if (new Set(sameRevision.map((entry) => entry.hash)).size > 1 && !sharedKindResolvesConflict(latest.kind)) {
       diagnostics.conflicts.push({
         kind: latest.kind,
@@ -28330,7 +28351,7 @@ function foldSharedRows(items, context, includeHistory, values2, previousValues 
         writers: [...new Set(sameRevision.map((entry) => entry.writer))].sort()
       });
     }
-    records2.set(identity, current);
+    records2.set(identity, { ...currentHeads.at(-1) });
   }
   diagnostics.conflicts.sort((a, b) => compareText(sharedRecordKey(a.kind, a.key), sharedRecordKey(b.kind, b.key)));
   const revision = sha256Base64Url(canonicalJson([...records2].sort(([a], [b]) => compareText(a, b)).map(([key, record2]) => [
